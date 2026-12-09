@@ -102,3 +102,7 @@ live-edit/
 *.jks
 *.keystore
 android-app/.gradle/
+
+# Rust build artifacts
+native/**/target/
+native/onetap-native/Cargo.lock

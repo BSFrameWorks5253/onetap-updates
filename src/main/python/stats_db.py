@@ -219,9 +219,10 @@ def delete_folder(conn, folder):
     conn.commit()
     return deleted
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description="One Tap Stats SQLite Backend")
     parser.add_argument('--db', help="Path to sqlite db file")
+    parser.add_argument('--worker', action='store_true', help="Run as persistent JSON-line worker")
     parser.add_argument('--init', action='store_true', help="Initialize database")
     parser.add_argument('--get-all', action='store_true', help="Retrieve all stats as JSON")
     parser.add_argument('--insert-batch', action='store_true', help="Insert batch from stdin or file")
@@ -236,7 +237,71 @@ def main():
     parser.add_argument('--new-serial', help="New serial number")
     parser.add_argument('--new-year', type=int, help="New year")
     parser.add_argument('--new-city', help="New city")
+    return parser
 
+def execute_command(conn, db_file, args, stdin_data=None):
+    if args.init:
+        return {'success': True, 'db': db_file}
+
+    if args.delete_safar and args.from_safar:
+        count = delete_safar(conn, args.from_safar)
+        return {'success': True, 'deleted': count, 'safar': args.from_safar}
+
+    if args.delete_folder and args.from_folder:
+        count = delete_folder(conn, args.from_folder)
+        return {'success': True, 'deleted': count, 'folder': args.from_folder}
+
+    if args.rename_safar and args.from_safar and args.to_safar:
+        count = rename_safar(conn, args.from_safar, args.to_safar, args.new_serial, args.new_year, args.new_city)
+        return {'success': True, 'updated': count, 'safar': args.to_safar}
+
+    if args.reassign_safar and args.from_safar:
+        count = reassign_safar(conn, args.from_safar, args.to_safar)
+        return {'success': True, 'updated': count, 'safar': args.to_safar}
+
+    if args.insert_batch:
+        data_str = ''
+        if args.data:
+            if os.path.isfile(args.data):
+                with open(args.data, 'r', encoding='utf-8') as f:
+                    data_str = f.read()
+            else:
+                data_str = args.data
+        elif stdin_data is not None:
+            data_str = stdin_data
+        else:
+            data_str = sys.stdin.read()
+
+        records = json.loads(data_str) if data_str.strip() else []
+        count = insert_records(conn, records)
+        return {'success': True, 'count': count}
+
+    if args.get_all:
+        records = get_all_records(conn)
+        return {'success': True, 'records': records}
+
+    # Default fallback
+    return {'success': True, 'db': db_file}
+
+def run_worker_loop(parser, conn, db_file):
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        req_id = None
+        try:
+            req = json.loads(line)
+            req_id = req.get('id')
+            req_args = parser.parse_args(req.get('args', []))
+            result = execute_command(conn, db_file, req_args, req.get('stdin'))
+            sys.stdout.write(json.dumps({'id': req_id, 'result': result}) + '\n')
+            sys.stdout.flush()
+        except Exception as e:
+            sys.stdout.write(json.dumps({'id': req_id, 'result': {'success': False, 'error': str(e)}}) + '\n')
+            sys.stdout.flush()
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     db_file = get_db_path(args.db)
 
@@ -244,53 +309,12 @@ def main():
         conn = get_connection(db_file)
         init_db(conn)
 
-        if args.init:
-            print(json.dumps({'success': True, 'db': db_file}))
+        if args.worker:
+            run_worker_loop(parser, conn, db_file)
             return
 
-        if args.delete_safar and args.from_safar:
-            count = delete_safar(conn, args.from_safar)
-            print(json.dumps({'success': True, 'deleted': count, 'safar': args.from_safar}))
-            return
-
-        if args.delete_folder and args.from_folder:
-            count = delete_folder(conn, args.from_folder)
-            print(json.dumps({'success': True, 'deleted': count, 'folder': args.from_folder}))
-            return
-
-        if args.rename_safar and args.from_safar and args.to_safar:
-            count = rename_safar(conn, args.from_safar, args.to_safar, args.new_serial, args.new_year, args.new_city)
-            print(json.dumps({'success': True, 'updated': count, 'safar': args.to_safar}))
-            return
-
-        if args.reassign_safar and args.from_safar:
-            count = reassign_safar(conn, args.from_safar, args.to_safar)
-            print(json.dumps({'success': True, 'updated': count, 'safar': args.to_safar}))
-            return
-
-        if args.insert_batch:
-            data_str = ''
-            if args.data:
-                if os.path.isfile(args.data):
-                    with open(args.data, 'r', encoding='utf-8') as f:
-                        data_str = f.read()
-                else:
-                    data_str = args.data
-            else:
-                data_str = sys.stdin.read()
-
-            records = json.loads(data_str) if data_str.strip() else []
-            count = insert_records(conn, records)
-            print(json.dumps({'success': True, 'count': count}))
-            return
-
-        if args.get_all:
-            records = get_all_records(conn)
-            print(json.dumps({'success': True, 'records': records}))
-            return
-
-        # Default fallback
-        print(json.dumps({'success': True, 'db': db_file}))
+        result = execute_command(conn, db_file, args)
+        print(json.dumps(result))
 
     except Exception as e:
         print(json.dumps({'success': False, 'error': str(e)}))

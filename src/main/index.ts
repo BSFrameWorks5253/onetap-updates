@@ -902,8 +902,9 @@ app.whenReady().then(() => {
         console.log('[local-resource] Request URL:', request.url, '→ Resolved path:', rawPath);
       }
 
-      const { existsSync } = await import('fs')
-      if (!existsSync(rawPath)) {
+      try {
+        await fs.promises.access(rawPath)
+      } catch {
         return new Response('File not found', { status: 404 })
       }
 
@@ -941,11 +942,7 @@ app.whenReady().then(() => {
       const contentType = MIME[extname] || 'application/octet-stream'
 
       // Read file from disk and return as Response
-      const { readFile, stat } = await import('fs/promises')
-
-      if (!existsSync(rawPath)) {
-        return new Response('File not found', { status: 404 })
-      }
+      const { readFile, stat } = fs.promises
 
       const fileStat = await stat(rawPath)
       if (!fileStat.isFile()) {
@@ -962,8 +959,7 @@ app.whenReady().then(() => {
           const end = match[2] ? parseInt(match[2], 10) : Math.min(start + 1024 * 1024, fileSize - 1)
           const chunkSize = end - start + 1
 
-          const { createReadStream } = await import('fs')
-          const stream = createReadStream(rawPath, { start, end })
+          const stream = fs.createReadStream(rawPath, { start, end })
 
           // Convert Node.js stream to WHATWG ReadableStream
           const webStream = new ReadableStream({
@@ -1152,7 +1148,6 @@ app.whenReady().then(() => {
   registerUserProfileIPC()
   registerTitleAutomodeIPC()
   registerAnyShareIPC()
-  initRemoteControlServer()
 
   // ── Universal Child App Loader & Splash Screen Synchronization ──
   const APP_ID = 'one-tap'
@@ -1169,10 +1164,14 @@ app.whenReady().then(() => {
 
   createWindow()
   initDynamicIsland(() => mainWindow)
-  setTimeout(() => startWatcher(), 2000)
-  startDriveWatcherDaemon(() => mainWindow)
-  initAnyShareBridge(mainWindow)
-  initStatsSyncDaemon()
+  // Defer background daemons slightly so initial window paint and IPC stay instant
+  setTimeout(() => {
+    startWatcher()
+    initRemoteControlServer()
+    startDriveWatcherDaemon(() => mainWindow)
+    initAnyShareBridge(mainWindow)
+    initStatsSyncDaemon()
+  }, 1500)
 
   // Apply Adobe-style custom folder icon branding to program folder in production
   if (app.isPackaged) {

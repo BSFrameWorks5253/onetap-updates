@@ -16,6 +16,7 @@ import os from 'os'
 import { spawnSync, spawn } from 'child_process'
 import * as XLSX from 'xlsx'
 import { extractCity } from '../core/safarHierarchy'
+import { getVolumeLabelsRust } from '../core/rustBridge'
 
 const VIDEO_EXTS = new Set([
   '.mp4', '.mov', '.avi', '.mkv', '.mts', '.m2ts', '.mxf', '.wmv',
@@ -139,43 +140,60 @@ for (const letter of ['C:', 'D:', 'E:', 'F:', 'G:', 'H:', 'I:', 'J:']) {
 export function refreshDriveLabelsAsync(): void {
   if (isFetchingLabels) return
   isFetchingLabels = true
-  try {
-    const ps = spawn('powershell', ['-NoProfile', '-Command', 'Get-Volume | Select-Object DriveLetter, FileSystemLabel | ConvertTo-Json'], {
-      windowsHide: true
-    })
-    let stdout = ''
-    ps.stdout?.on('data', (chunk) => { stdout += chunk.toString() })
-    ps.on('close', (code) => {
-      isFetchingLabels = false
-      if (code === 0 && stdout.trim()) {
-        try {
-          const data = JSON.parse(stdout.trim())
-          const items = Array.isArray(data) ? data : [data]
-          for (const item of items) {
-            if (item.DriveLetter) {
-              const letter = item.DriveLetter.toUpperCase() + ':'
-              const label = (item.FileSystemLabel || '').trim() || `Drive ${letter}`
-              driveLabelCache.set(letter, label)
-              driveLabelCache.set(letter + '\\', label)
-              driveLabelCache.set(letter.slice(0, 1), label)
-            }
+  getVolumeLabelsRust()
+    .then((rustItems) => {
+      if (rustItems && rustItems.length > 0) {
+        for (const item of rustItems) {
+          if (item.driveLetter) {
+            const letter = item.driveLetter.toUpperCase() + ':'
+            const label = (item.label || '').trim() || `Drive ${letter}`
+            driveLabelCache.set(letter, label)
+            driveLabelCache.set(letter + '\\', label)
+            driveLabelCache.set(letter.slice(0, 1), label)
           }
-          lastLabelFetch = Date.now()
-        } catch {}
+        }
+        lastLabelFetch = Date.now()
+        isFetchingLabels = false
+        return
       }
+      // Fallback to PowerShell if native Rust binary is unavailable
+      const ps = spawn('powershell', ['-NoProfile', '-Command', 'Get-Volume | Select-Object DriveLetter, FileSystemLabel | ConvertTo-Json'], {
+        windowsHide: true
+      })
+      let stdout = ''
+      ps.stdout?.on('data', (chunk) => { stdout += chunk.toString() })
+      ps.on('close', (code) => {
+        isFetchingLabels = false
+        if (code === 0 && stdout.trim()) {
+          try {
+            const data = JSON.parse(stdout.trim())
+            const items = Array.isArray(data) ? data : [data]
+            for (const item of items) {
+              if (item.DriveLetter) {
+                const letter = item.DriveLetter.toUpperCase() + ':'
+                const label = (item.FileSystemLabel || '').trim() || `Drive ${letter}`
+                driveLabelCache.set(letter, label)
+                driveLabelCache.set(letter + '\\', label)
+                driveLabelCache.set(letter.slice(0, 1), label)
+              }
+            }
+            lastLabelFetch = Date.now()
+          } catch {}
+        }
+      })
+      ps.on('error', () => { isFetchingLabels = false })
     })
-    ps.on('error', () => { isFetchingLabels = false })
-  } catch {
-    isFetchingLabels = false
-  }
+    .catch(() => {
+      isFetchingLabels = false
+    })
 }
 
-// Initial trigger in background
-setTimeout(() => { refreshDriveLabelsAsync() }, 1000)
+// Initial trigger in background (deferred past startup)
+setTimeout(() => { refreshDriveLabelsAsync() }, 4000)
 
 export function getDriveVolumeLabels(): Map<string, string> {
   const now = Date.now()
-  if (now - lastLabelFetch > 30000) {
+  if (now - lastLabelFetch > 300000) {
     refreshDriveLabelsAsync()
   }
   return driveLabelCache

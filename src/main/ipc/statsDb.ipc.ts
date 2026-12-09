@@ -12,6 +12,7 @@ import path from 'path'
 import fs from 'fs'
 import { spawn, spawnSync } from 'child_process'
 import { get, setAndSave, getSettingsFolder } from '../core/settingsManager'
+import { PersistentPythonWorker } from '../core/pythonWorker'
 
 type WinGetter = () => BrowserWindow | null
 
@@ -67,7 +68,19 @@ function getPythonCmds(): string[] {
   return [...candidates, 'python', 'py', 'python3']
 }
 
+const statsWorker = new PersistentPythonWorker(
+  getStatsScriptPath,
+  () => ['--db', getStatsDbPath()],
+  getPythonCmds
+)
+
 async function runPythonDb(args: string[], stdinData?: string): Promise<any> {
+  // Fast path: reuse warm persistent Python worker (zero process-spawn overhead)
+  const workerResult = await statsWorker.request(args, stdinData)
+  if (workerResult !== null) {
+    return workerResult
+  }
+
   const script = getStatsScriptPath()
   if (!script) return null
 
