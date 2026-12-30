@@ -2,7 +2,7 @@ import http from 'http'
 import os from 'os'
 import crypto from 'crypto'
 import { spawn, ChildProcessWithoutNullStreams } from 'child_process'
-import { BrowserWindow, desktopCapturer, ipcMain, screen } from 'electron'
+import { BrowserWindow, ipcMain, screen } from 'electron'
 import type { Duplex } from 'stream'
 
 export interface RemoteControlInfo {
@@ -16,15 +16,12 @@ const SESSION_TOKEN = crypto.randomBytes(8).toString('hex')
 
 let activePort = DEFAULT_PORT
 let httpServer: http.Server | null = null
-let streamTimer: ReturnType<typeof setTimeout> | null = null
-let isCapturing = false
 let psWorker: ChildProcessWithoutNullStreams | null = null
 let cachedWifiSnapshot: any = null
 const mainScheduledRenders = new Map<string, ReturnType<typeof setTimeout>>()
 
 interface WsClient {
   socket: Duplex
-  streaming: boolean
 }
 
 const clients = new Set<WsClient>()
@@ -136,8 +133,7 @@ function handleRemoteCommand(client: WsClient, msg: any) {
   const type = String(msg.type || '')
 
   if (type === 'stream') {
-    client.streaming = Boolean(msg.enabled)
-    updateStreamLoop()
+    // Screen sharing removed to prevent laptop performance lag
     return
   }
 
@@ -231,57 +227,8 @@ function handleRemoteCommand(client: WsClient, msg: any) {
   }
 }
 
-async function captureAndBroadcastFrame() {
-  if (isCapturing) return
-  const targets = Array.from(clients).filter((c) => c.streaming && !c.socket.destroyed)
-  if (targets.length === 0) return
-  isCapturing = true
-  try {
-    const sources = await desktopCapturer.getSources({
-      types: ['screen'],
-      thumbnailSize: { width: 960, height: 540 }
-    })
-    const primary = sources[0]
-    if (primary && !primary.thumbnail.isEmpty()) {
-      const jpg = primary.thumbnail.toJPEG(58)
-      for (const c of targets) {
-        sendWsFrame(c.socket, 0x2, jpg)
-      }
-    }
-  } catch {} finally {
-    isCapturing = false
-  }
-}
-
-function scheduleNextFrame() {
-  if (streamTimer) {
-    clearTimeout(streamTimer)
-    streamTimer = null
-  }
-  const anyStreaming = Array.from(clients).some((c) => c.streaming && !c.socket.destroyed)
-  if (!anyStreaming) return
-  streamTimer = setTimeout(async () => {
-    await captureAndBroadcastFrame()
-    scheduleNextFrame()
-  }, 260)
-}
-
-function updateStreamLoop() {
-  const anyStreaming = Array.from(clients).some((c) => c.streaming && !c.socket.destroyed)
-  if (!anyStreaming) {
-    if (streamTimer) {
-      clearTimeout(streamTimer)
-      streamTimer = null
-    }
-    return
-  }
-  if (!streamTimer) {
-    void captureAndBroadcastFrame().then(() => scheduleNextFrame())
-  }
-}
-
 function attachWsClient(socket: Duplex) {
-  const client: WsClient = { socket, streaming: false }
+  const client: WsClient = { socket }
   clients.add(client)
   let buffer = Buffer.alloc(0)
 
@@ -345,7 +292,6 @@ function attachWsClient(socket: Duplex) {
 
   const cleanup = () => {
     clients.delete(client)
-    updateStreamLoop()
   }
   socket.on('close', cleanup)
   socket.on('error', cleanup)
@@ -565,10 +511,6 @@ export function initRemoteControlServer() {
 }
 
 export function stopRemoteControlServer() {
-  if (streamTimer) {
-    clearTimeout(streamTimer)
-    streamTimer = null
-  }
   for (const [, t] of mainScheduledRenders.entries()) {
     clearTimeout(t)
   }

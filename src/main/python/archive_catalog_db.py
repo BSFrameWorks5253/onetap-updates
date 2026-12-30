@@ -1861,11 +1861,12 @@ def query_vault_chat(
     }
 
 
-def main():
-    """CLI runner for IPC invocations."""
+def build_parser():
+    """CLI argument parser for Archive Catalog Database."""
     import argparse
     parser = argparse.ArgumentParser(description="Archive Catalog Database CLI")
-    parser.add_argument('--action', required=True, choices=[
+    parser.add_argument('--worker', action='store_true', help="Run as persistent JSON-line worker")
+    parser.add_argument('--action', required=False, choices=[
         'init', 'list_safars', 'summary', 'search', 'gaps', 'delete', 'delete_item',
         'list_drives', 'save_drive', 'list_folders', 'list_dates', 'safar_days_breakdown', 'optimize_db',
         'set_upload_status', 'sync_tracker', 'rename_safar', 'update_safar_drive', 'chat_query'
@@ -1894,120 +1895,137 @@ def main():
     parser.add_argument('--drive_label', default='')
     parser.add_argument('--drive_location', default='')
     parser.add_argument('--drive_notes', default='')
+    return parser
 
+def execute_command(args):
+    if not args.action:
+        return {'success': False, 'error': 'Missing --action'}
+
+    if args.action == 'init':
+        init_db(args.db)
+        return {'success': True, 'db': args.db or get_default_db_path()}
+    if args.action == 'list_safars':
+        safars = list_safars(args.db)
+        return {'success': True, 'safars': safars}
+    if args.action == 'summary':
+        if not args.archive_id:
+            return {'success': False, 'error': 'Missing --archive_id'}
+        summary = get_safar_summary(args.archive_id, args.db)
+        return {'success': True, 'summary': summary}
+    if args.action == 'search':
+        res = search_media(
+            query=args.query,
+            archive_id=args.archive_id,
+            media_type=args.media_type,
+            event_code=args.event_code,
+            final_only=args.final_only,
+            search_target=args.search_target,
+            min_duration=args.min_duration,
+            max_duration=args.max_duration,
+            limit=args.limit,
+            offset=args.offset,
+            db_path=args.db
+        )
+        return {'success': True, 'result': res}
+    if args.action == 'gaps':
+        if not args.archive_id:
+            return {'success': False, 'error': 'Missing --archive_id'}
+        gaps = detect_sequence_gaps(args.archive_id, args.db)
+        return {'success': True, 'gaps': gaps}
+    if args.action == 'delete':
+        if not args.archive_id:
+            return {'success': False, 'error': 'Missing --archive_id'}
+        ok = delete_safar(args.archive_id, args.db)
+        return {'success': ok}
+    if args.action == 'delete_item':
+        if not args.item_id:
+            return {'success': False, 'error': 'Missing --item_id'}
+        if getattr(args, 'media_type', None) == 'folder':
+            ok = delete_folder_node(args.item_id, args.db)
+        else:
+            ok = delete_media_item(args.item_id, args.db)
+        return {'success': ok}
+    if args.action == 'list_drives':
+        drives = list_drives(args.db)
+        return {'success': True, 'drives': drives}
+    if args.action == 'save_drive':
+        if not args.drive_label:
+            return {'success': False, 'error': 'Missing --drive_label'}
+        did = add_or_update_drive(args.drive_label, args.drive_location, args.drive_notes, db_path=args.db)
+        return {'success': True, 'drive_id': did}
+    if args.action == 'list_folders':
+        if not args.archive_id:
+            return {'success': False, 'error': 'Missing --archive_id'}
+        folders = list_archive_folders(args.archive_id, args.db)
+        return {'success': True, 'folders': folders}
+    if args.action == 'list_dates':
+        if not args.archive_id:
+            return {'success': False, 'error': 'Missing --archive_id'}
+        dates = list_archive_dates(args.archive_id, args.db)
+        return {'success': True, 'dates': dates}
+    if args.action == 'safar_days_breakdown':
+        if not args.archive_id:
+            return {'success': False, 'error': 'Missing --archive_id'}
+        return get_safar_days_breakdown(args.archive_id, args.db)
+    if args.action == 'optimize_db':
+        return optimize_database(args.db)
+    if args.action == 'set_upload_status':
+        if not args.item_id or not args.upload_status:
+            return {'success': False, 'error': 'Missing --item_id or --upload_status'}
+        ok = update_media_upload_status(args.item_id, args.upload_status, args.db)
+        return {'success': ok, 'item_id': args.item_id, 'upload_status': args.upload_status}
+    if args.action == 'sync_tracker':
+        return sync_tracker_statuses(args.archive_id, args.db)
+    if args.action == 'chat_query':
+        if not args.query:
+            return {'success': False, 'error': 'Missing --query'}
+        return query_vault_chat(args.query, archive_id=args.archive_id, db_path=args.db)
+    if args.action in ('rename_safar', 'update_safar_drive'):
+        target = args.archive_id if args.archive_id else args.safar_name
+        if not target:
+            return {'success': False, 'error': 'Missing --archive_id or --safar_name'}
+        return rename_safar(
+            archive_id_or_name=target,
+            new_name=args.new_name or None,
+            new_city=args.city or None,
+            new_year=args.year,
+            new_serial=args.serial or None,
+            new_drive_label=args.new_drive_label or None,
+            new_drive_letter=args.new_drive_letter or None,
+            new_root_path=args.new_root_path or None,
+            db_path=args.db
+        )
+    return {'success': False, 'error': f'Unknown action: {args.action}'}
+
+def run_worker_loop(parser):
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        req_id = None
+        try:
+            req = json.loads(line)
+            req_id = req.get('id')
+            req_args = parser.parse_args(req.get('args', []))
+            result = execute_command(req_args)
+            sys.stdout.write(json.dumps({'id': req_id, 'result': result}) + '\n')
+            sys.stdout.flush()
+        except Exception as e:
+            sys.stdout.write(json.dumps({'id': req_id, 'result': {'success': False, 'error': str(e)}}) + '\n')
+            sys.stdout.flush()
+
+def main():
+    """CLI runner for IPC invocations."""
+    parser = build_parser()
     args = parser.parse_args()
 
     try:
-        if args.action == 'init':
-            init_db(args.db)
-            print(json.dumps({'success': True, 'db': args.db or get_default_db_path()}))
-        elif args.action == 'list_safars':
-            safars = list_safars(args.db)
-            print(json.dumps({'success': True, 'safars': safars}))
-        elif args.action == 'summary':
-            if not args.archive_id:
-                print(json.dumps({'success': False, 'error': 'Missing --archive_id'}))
-                return
-            summary = get_safar_summary(args.archive_id, args.db)
-            print(json.dumps({'success': True, 'summary': summary}))
-        elif args.action == 'search':
-            res = search_media(
-                query=args.query,
-                archive_id=args.archive_id,
-                media_type=args.media_type,
-                event_code=args.event_code,
-                final_only=args.final_only,
-                search_target=args.search_target,
-                min_duration=args.min_duration,
-                max_duration=args.max_duration,
-                limit=args.limit,
-                offset=args.offset,
-                db_path=args.db
-            )
-            print(json.dumps({'success': True, 'result': res}))
-        elif args.action == 'gaps':
-            if not args.archive_id:
-                print(json.dumps({'success': False, 'error': 'Missing --archive_id'}))
-                return
-            gaps = detect_sequence_gaps(args.archive_id, args.db)
-            print(json.dumps({'success': True, 'gaps': gaps}))
-        elif args.action == 'delete':
-            if not args.archive_id:
-                print(json.dumps({'success': False, 'error': 'Missing --archive_id'}))
-                return
-            ok = delete_safar(args.archive_id, args.db)
-            print(json.dumps({'success': ok}))
-        elif args.action == 'delete_item':
-            if not args.item_id:
-                print(json.dumps({'success': False, 'error': 'Missing --item_id'}))
-                return
-            if getattr(args, 'media_type', None) == 'folder':
-                ok = delete_folder_node(args.item_id, args.db)
-            else:
-                ok = delete_media_item(args.item_id, args.db)
-            print(json.dumps({'success': ok}))
-        elif args.action == 'list_drives':
-            drives = list_drives(args.db)
-            print(json.dumps({'success': True, 'drives': drives}))
-        elif args.action == 'save_drive':
-            if not args.drive_label:
-                print(json.dumps({'success': False, 'error': 'Missing --drive_label'}))
-                return
-            did = add_or_update_drive(args.drive_label, args.drive_location, args.drive_notes, db_path=args.db)
-            print(json.dumps({'success': True, 'drive_id': did}))
-        elif args.action == 'list_folders':
-            if not args.archive_id:
-                print(json.dumps({'success': False, 'error': 'Missing --archive_id'}))
-                return
-            folders = list_archive_folders(args.archive_id, args.db)
-            print(json.dumps({'success': True, 'folders': folders}))
-        elif args.action == 'list_dates':
-            if not args.archive_id:
-                print(json.dumps({'success': False, 'error': 'Missing --archive_id'}))
-                return
-            dates = list_archive_dates(args.archive_id, args.db)
-            print(json.dumps({'success': True, 'dates': dates}))
-        elif args.action == 'safar_days_breakdown':
-            if not args.archive_id:
-                print(json.dumps({'success': False, 'error': 'Missing --archive_id'}))
-                return
-            breakdown = get_safar_days_breakdown(args.archive_id, args.db)
-            print(json.dumps(breakdown))
-        elif args.action == 'optimize_db':
-            res = optimize_database(args.db)
-            print(json.dumps(res))
-        elif args.action == 'set_upload_status':
-            if not args.item_id or not args.upload_status:
-                print(json.dumps({'success': False, 'error': 'Missing --item_id or --upload_status'}))
-                return
-            ok = update_media_upload_status(args.item_id, args.upload_status, args.db)
-            print(json.dumps({'success': ok, 'item_id': args.item_id, 'upload_status': args.upload_status}))
-        elif args.action == 'sync_tracker':
-            res = sync_tracker_statuses(args.archive_id, args.db)
-            print(json.dumps(res))
-        elif args.action == 'chat_query':
-            if not args.query:
-                print(json.dumps({'success': False, 'error': 'Missing --query'}))
-                return
-            res = query_vault_chat(args.query, archive_id=args.archive_id, db_path=args.db)
-            print(json.dumps(res))
-        elif args.action in ('rename_safar', 'update_safar_drive'):
-            target = args.archive_id if args.archive_id else args.safar_name
-            if not target:
-                print(json.dumps({'success': False, 'error': 'Missing --archive_id or --safar_name'}))
-                return
-            res = rename_safar(
-                archive_id_or_name=target,
-                new_name=args.new_name or None,
-                new_city=args.city or None,
-                new_year=args.year,
-                new_serial=args.serial or None,
-                new_drive_label=args.new_drive_label or None,
-                new_drive_letter=args.new_drive_letter or None,
-                new_root_path=args.new_root_path or None,
-                db_path=args.db
-            )
-            print(json.dumps(res))
+        if args.worker:
+            run_worker_loop(parser)
+            return
+
+        result = execute_command(args)
+        print(json.dumps(result))
     except Exception as e:
         print(json.dumps({'success': False, 'error': str(e)}))
         sys.exit(1)

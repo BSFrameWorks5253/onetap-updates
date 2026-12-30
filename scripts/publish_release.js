@@ -21,7 +21,7 @@ const { execSync } = require('child_process')
 
 const ROOT_DIR = path.resolve(__dirname, '..')
 const GITHUB_OWNER = 'BSFrameWorks5253'
-const GITHUB_REPO = 'onetap-workstation'
+const GITHUB_REPO = 'onetap-updates'
 
 function log(msg) {
   console.log(`\x1b[36m[OneTap Release]\x1b[0m ${msg}`)

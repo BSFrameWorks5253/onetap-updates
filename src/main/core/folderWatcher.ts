@@ -11,7 +11,9 @@ type WinGetter = () => BrowserWindow | null
 let mainWindowRef: WinGetter = () => null
 let fsWatcher: fs.FSWatcher | null = null
 let autoRestartTimer: NodeJS.Timeout | null = null
+let scanInterval: NodeJS.Timeout | null = null
 const processingFiles = new Set<string>()
+const pendingFiles = new Set<string>()
 
 export function initWatcher(getWin: WinGetter): void {
   mainWindowRef = getWin
@@ -62,17 +64,35 @@ async function scanAndProcessExisting(watchDir: string, outDir: string): Promise
     for (const f of files) {
       if (path.extname(f).toLowerCase() === '.png') {
         const fullSrc = path.join(watchDir, f)
-        if (!processingFiles.has(fullSrc)) {
-          processingFiles.add(fullSrc)
-          processFile(fullSrc, outDir, f).finally(() => {
-            processingFiles.delete(fullSrc)
-          })
-        }
+        enqueueFile(fullSrc, outDir, f)
       }
     }
   } catch (err) {
     console.error('[Folder Watcher] Error scanning existing files:', err)
   }
+}
+
+/**
+ * Enqueue a PNG file for conversion, coalescing overlapping events instead of dropping them.
+ */
+function enqueueFile(srcPath: string, outDir: string, filename: string): void {
+  if (processingFiles.has(srcPath)) {
+    pendingFiles.add(srcPath)
+    return
+  }
+
+  processingFiles.add(srcPath)
+  processFile(srcPath, outDir, filename).finally(() => {
+    setTimeout(() => {
+      processingFiles.delete(srcPath)
+      if (pendingFiles.has(srcPath)) {
+        pendingFiles.delete(srcPath)
+        if (fs.existsSync(srcPath)) {
+          enqueueFile(srcPath, outDir, filename)
+        }
+      }
+    }, 300)
+  })
 }
 
 export function startWatcher(): void {
@@ -118,31 +138,22 @@ export function startWatcher(): void {
 
     console.log(`[Folder Watcher] Active and monitoring: "${watchDir}" -> Output: "${outDir}"`)
 
-    // Sweep existing PNGs right now so nothing is missed
+    // Sweep existing PNGs right now and periodically as a fallback for missed fs.watch events
     scanAndProcessExisting(watchDir, outDir)
+    scanInterval = setInterval(() => {
+      scanAndProcessExisting(watchDir, outDir)
+    }, 5000)
 
     // Start robust watcher
-    fsWatcher = fs.watch(watchDir, { persistent: true }, async (_eventType, filename) => {
+    fsWatcher = fs.watch(watchDir, { persistent: true }, (_eventType, filename) => {
       if (!filename) return
-      
+
       const ext = path.extname(filename).toLowerCase()
       if (ext !== '.png') return
 
       const srcPath = path.join(watchDir, filename)
-      
-      // Prevent duplicate simultaneous processing of the same file
-      if (processingFiles.has(srcPath)) return
-      processingFiles.add(srcPath)
-
       console.log(`[Folder Watcher] Event detected for PNG: ${filename}`)
-
-      // Convert asynchronously
-      processFile(srcPath, outDir, filename).finally(() => {
-        // Keep in set for 500ms debounce to ignore trailing change events
-        setTimeout(() => {
-          processingFiles.delete(srcPath)
-        }, 500)
-      })
+      enqueueFile(srcPath, outDir, filename)
     })
 
     // Handle unexpected watcher errors to prevent unhandled crashes
@@ -174,33 +185,48 @@ function scheduleAutoRestart(): void {
 }
 
 /**
+ * Wait until a newly written file stops changing size/mtime and can be opened for reading.
+ * Handles Windows Snipping Tool / OneDrive delayed flushes and temporary write locks.
+ */
+async function waitForFileReady(srcPath: string): Promise<boolean> {
+  let prevSize = -1
+  let prevMtime = -1
+
+  for (let attempt = 0; attempt < 25; attempt++) {
+    try {
+      if (!fs.existsSync(srcPath)) return false
+
+      const stat = await fs.promises.stat(srcPath)
+      if (stat.size > 0) {
+        const handle = await fs.promises.open(srcPath, 'r')
+        await handle.close()
+
+        if (stat.size === prevSize && stat.mtimeMs === prevMtime) {
+          return true
+        }
+        prevSize = stat.size
+        prevMtime = stat.mtimeMs
+      }
+    } catch {
+      // File still locked by writing process; reset stability tracking
+      prevSize = -1
+      prevMtime = -1
+    }
+    await new Promise(r => setTimeout(r, 200))
+  }
+
+  return false
+}
+
+/**
  * Fast asynchronous file conversion engine
  * Uses sharp (native libvips) for ~10ms high-quality conversion with ffmpeg fallback.
  */
 async function processFile(srcPath: string, outDir: string, filename: string): Promise<void> {
-  // Wait briefly for file write lock release (e.g. while Windows screenshot or exporter finishes writing)
-  let isReady = false
-  for (let attempt = 0; attempt < 12; attempt++) {
-    try {
-      if (!fs.existsSync(srcPath)) {
-        return
-      }
-      const stat = await fs.promises.stat(srcPath)
-      if (stat.size > 0) {
-        // Verify read handle can be acquired
-        const handle = await fs.promises.open(srcPath, 'r')
-        await handle.close()
-        isReady = true
-        break
-      }
-    } catch {
-      // File still locked by writing process
-    }
-    await new Promise(r => setTimeout(r, 40)) // 40ms interval = max 480ms
-  }
+  const isReady = await waitForFileReady(srcPath)
 
   if (!isReady || !fs.existsSync(srcPath)) {
-    console.warn(`[Folder Watcher] Source file not accessible or removed: ${srcPath}`)
+    console.warn(`[Folder Watcher] Source file not accessible or still writing: ${srcPath}`)
     return
   }
 
@@ -251,7 +277,7 @@ async function processFile(srcPath: string, outDir: string, filename: string): P
     }
   }
 
-  if (converted && fs.existsSync(dstPath)) {
+  if (converted && fs.existsSync(dstPath) && fs.statSync(dstPath).size > 0) {
     console.log(`[Folder Watcher] Conversion successful: ${dstName}`)
 
     // Delete source PNG file cleanly
@@ -279,6 +305,11 @@ export function stopWatcher(): void {
     clearTimeout(autoRestartTimer)
     autoRestartTimer = null
   }
+  if (scanInterval) {
+    clearInterval(scanInterval)
+    scanInterval = null
+  }
+  pendingFiles.clear()
   if (fsWatcher) {
     try {
       fsWatcher.close()

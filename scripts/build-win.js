@@ -96,21 +96,25 @@ function ensureInstallerNsh() {
 function ensureProcessClosed() {
   if (process.platform === 'win32') {
     try {
-      execSync('powershell -NoProfile -Command "Stop-Process -Name \'Uni Desk\', \'One Tap\' -Force -ErrorAction SilentlyContinue"', { stdio: 'ignore' })
+      execSync('powershell -NoProfile -Command "Stop-Process -Name \'Uni Desk\', \'One Tap\' -Force -ErrorAction SilentlyContinue"', { stdio: 'ignore', timeout: 5000 })
     } catch {}
-
-    const unlocker = path.join(__dirname, 'unlock_asar.ps1')
-    if (fs.existsSync(unlocker)) {
-      try {
-        execSync(`powershell -NoProfile -ExecutionPolicy Bypass -File "${unlocker}"`, { stdio: 'ignore' })
-      } catch {}
-    }
 
     const unpackedDir = path.join(process.cwd(), 'release', 'win-unpacked')
     if (fs.existsSync(unpackedDir)) {
       try {
         fs.rmSync(unpackedDir, { recursive: true, force: true })
-      } catch {}
+      } catch {
+        // Only invoke handle unlocker if deletion failed due to a locked file, with a strict timeout
+        const unlocker = path.join(__dirname, 'unlock_asar.ps1')
+        if (fs.existsSync(unlocker)) {
+          try {
+            execSync(`powershell -NoProfile -ExecutionPolicy Bypass -File "${unlocker}"`, { stdio: 'ignore', timeout: 5000 })
+          } catch {}
+          try {
+            fs.rmSync(unpackedDir, { recursive: true, force: true })
+          } catch {}
+        }
+      }
     }
   }
 }

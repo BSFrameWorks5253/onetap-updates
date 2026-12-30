@@ -492,75 +492,56 @@ def build_linux(log_fn) -> bool:
     log_fn('-'*56 + '\n')
     return _stream_cmd(f'{NPM_CMD} run build:linux', log_fn)
 
+def _find_setup_exe(version: str):
+    for d in ['release', 'dist', 'out']:
+        if not os.path.exists(d):
+            continue
+        for f in os.listdir(d):
+            if f.lower().endswith('.exe') and ('setup' in f.lower() or 'onetap' in f.lower()) and is_version_match(f, version):
+                return os.path.join(d, f)
+    return None
+
 def compile_installer(version: str, log_fn):
-    """Run NSIS (Linux or Windows) or Inno Setup (Windows only) to produce Setup.exe."""
+    """Run Inno Setup (Windows), NSIS (Linux or Windows), or electron-builder NSIS to produce Setup.exe."""
     nsis = get_makensis_path()
     iscc = get_iscc_path()
     # On Windows, prefer Inno Setup (ISCC) for professional branding, quick compilation, and taskbar AUMID registration
     if iscc and IS_WIN:
         iss_file = os.path.join('installer', 'installer.iss')
-        if not os.path.exists(iss_file):
+        if os.path.exists(iss_file):
+            log_fn('\n' + '-'*56)
+            log_fn('  COMPILING INNO SETUP INSTALLER  (ISCC)')
+            log_fn('-'*56 + '\n')
+            ok = _stream_cmd(f'"{iscc}" /DAppVersion="{version}" /DOutputBaseFilename="OneTap-Setup-V-{version}" installer.iss', log_fn, cwd='installer')
+            if ok:
+                found = _find_setup_exe(version)
+                if found:
+                    return found
+        else:
             log_fn(f'[Installer] Inno Setup script not found at {iss_file}')
-            return None
-        log_fn('\n' + '-'*56)
-        log_fn('  COMPILING INNO SETUP INSTALLER  (ISCC)')
-        log_fn('-'*56 + '\n')
-        ok = _stream_cmd(f'"{iscc}" /DAppVersion="{version}" /DOutputBaseFilename="OneTap-Setup-V-{version}" installer.iss', log_fn, cwd='installer')
-        if ok:
-            for d in ['release', 'dist', 'out']:
-                if not os.path.exists(d):
-                    continue
-                for f in os.listdir(d):
-                    if f.lower().endswith('.exe') and ('setup' in f.lower() or 'onetap' in f.lower()) and is_version_match(f, version):
-                        return os.path.join(d, f)
-        return None
+
     if nsis:
         nsi_file = os.path.join('installer', 'installer.nsi')
-        if not os.path.exists(nsi_file):
+        if os.path.exists(nsi_file):
+            log_fn('\n' + '-'*56)
+            log_fn('  COMPILING NSIS SETUP INSTALLER  (makensis)')
+            log_fn('-'*56 + '\n')
+            unpacked_dir = os.path.join('release', 'win-unpacked')
+            if not os.path.exists(unpacked_dir) or not os.listdir(unpacked_dir):
+                log_fn('[Installer] Packaging unpacked binaries for NSIS installer...')
+                _stream_cmd('npx electron-builder --win dir -c.win.signAndEditExecutable=false', log_fn)
+            ok = _stream_cmd(f'"{nsis}" -DVERSION="{version}" installer.nsi', log_fn, cwd='installer')
+            if ok:
+                found = _find_setup_exe(version)
+                if found:
+                    return found
+        else:
             log_fn(f'[Installer] NSIS script not found at {nsi_file}')
-            return None
-        log_fn('\n' + '-'*56)
-        log_fn('  COMPILING NSIS SETUP INSTALLER  (makensis)')
-        log_fn('-'*56 + '\n')
-        unpacked_dir = os.path.join('release', 'win-unpacked')
-        if not os.path.exists(unpacked_dir) or not os.listdir(unpacked_dir):
-            log_fn('[Installer] Packaging unpacked binaries for NSIS installer...')
-            _stream_cmd('npx electron-builder --win dir -c.win.signAndEditExecutable=false', log_fn)
-        ok = _stream_cmd(f'"{nsis}" -DVERSION="{version}" installer.nsi', log_fn, cwd='installer')
-        if ok:
-            for d in ['release', 'dist', 'out']:
-                if not os.path.exists(d):
-                    continue
-                for f in os.listdir(d):
-                    if f.lower().endswith('.exe') and ('setup' in f.lower() or 'onetap' in f.lower()) and is_version_match(f, version):
-                        return os.path.join(d, f)
-        return None
-    if iscc and IS_WIN:
-        iss_file = os.path.join('installer', 'installer.iss')
-        if not os.path.exists(iss_file):
-            log_fn(f'[Installer] Inno Setup script not found at {iss_file}')
-            return None
-        log_fn('\n' + '-'*56)
-        log_fn('  COMPILING INNO SETUP INSTALLER  (ISCC)')
-        log_fn('-'*56 + '\n')
-        ok = _stream_cmd(f'"{iscc}" /DAppVersion="{version}" /DOutputBaseFilename="OneTap-Setup-V-{version}" installer.iss', log_fn, cwd='installer')
-        if ok:
-            for d in ['release', 'dist', 'out']:
-                if not os.path.exists(d):
-                    continue
-                for f in os.listdir(d):
-                    if f.lower().endswith('.exe') and ('setup' in f.lower() or 'onetap' in f.lower()) and is_version_match(f, version):
-                        return os.path.join(d, f)
-        return None
+
     log_fn('[Installer] Compiling NSIS Setup Installer via electron-builder (npm run build:win:nsis)...')
     ok = _stream_cmd(f'{NPM_CMD} run build:win:nsis', log_fn)
     if ok:
-        for d in ['release', 'dist', 'out']:
-            if not os.path.exists(d):
-                continue
-            for f in os.listdir(d):
-                if f.lower().endswith('.exe') and ('setup' in f.lower() or 'onetap' in f.lower()) and is_version_match(f, version):
-                    return os.path.join(d, f)
+        return _find_setup_exe(version)
     return None
 
 
@@ -630,7 +611,7 @@ def generate_github_markdown(version, whats_new, bugs_fixed, improvements, relea
 
 def upload_to_github(version: str, file_paths: list, release_body: str, log_fn) -> bool:
     token = os.environ.get('GITHUB_TOKEN', '')
-    repo  = os.environ.get('GITHUB_REPO', 'BSFrameWorks5253/onetap-workstation')
+    repo  = os.environ.get('GITHUB_REPO', 'BSFrameWorks5253/onetap-updates')
     if not token or 'your_github_token' in token:
         log_fn('[GitHub] GITHUB_TOKEN not set -- skipping upload.')
         return False
@@ -752,7 +733,7 @@ def fetch_google_clients(webhook_url=None) -> list:
 
 def generate_release_email(version, whats_new, bugs_fixed, improvements, release_notes, repo=None):
     if not repo:
-        repo = os.environ.get('GITHUB_REPO', 'BSFrameWorks5253/onetap-workstation')
+        repo = os.environ.get('GITHUB_REPO', 'BSFrameWorks5253/onetap-updates')
     v = version.strip().lstrip('vV')
     release_url  = f'https://github.com/{repo}/releases/tag/v{v}'
     download_url = f'https://github.com/{repo}/releases/download/v{v}/Uni.Desk.Setup.v{v}.exe'
@@ -1551,7 +1532,7 @@ class UniDeskStudio(ctk.CTk):
                     'version': version,
                     'versionCode': vcode,
                     'releaseDate': datetime.now().strftime('%Y-%m-%d'),
-                    'downloadUrl': f'https://github.com/BSFrameWorks5253/onetap-workstation/releases/download/v{version}-Mobile/One.Tap_V-{version}.apk',
+                    'downloadUrl': f'https://github.com/BSFrameWorks5253/onetap-updates/releases/download/v{version}-Mobile/One.Tap_V-{version}.apk',
                     'changelog': f'One Tap Studio Mobile v{version}'
                 }, f, indent=2)
         except Exception as e:
@@ -1934,7 +1915,7 @@ class UniDeskStudio(ctk.CTk):
 
         ctk.CTkLabel(r_repo, text='Target Repository:', font=(FONT_NAME, 11, 'bold'),
                      text_color=C_TEXT_MUTED).pack(side='left', padx=(0, 8))
-        repo_name = os.environ.get('GITHUB_REPO', 'BSFrameWorks5253/onetap-workstation')
+        repo_name = os.environ.get('GITHUB_REPO', 'BSFrameWorks5253/onetap-updates')
         ctk.CTkLabel(r_repo, text=repo_name, font=(FONT_MONO_NAME, 11, 'bold'),
                      fg_color=C_CARD_ALT, text_color=C_PRIMARY, corner_radius=6, padx=8, pady=3).pack(side='left')
 

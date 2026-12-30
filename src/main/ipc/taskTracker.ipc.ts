@@ -17,6 +17,7 @@ import { spawnSync, spawn } from 'child_process'
 import * as XLSX from 'xlsx'
 import { extractCity } from '../core/safarHierarchy'
 import { getVolumeLabelsRust } from '../core/rustBridge'
+import { PersistentPythonWorker } from '../core/pythonWorker'
 
 const VIDEO_EXTS = new Set([
   '.mp4', '.mov', '.avi', '.mkv', '.mts', '.m2ts', '.mxf', '.wmv',
@@ -234,7 +235,20 @@ function getTrackerScriptPath(): string | null {
 
 let detectedPythonCmd: string | null = null
 
-function runTrackerDbAsync(args: string[], stdinData?: string): Promise<any> {
+const trackerWorker = new PersistentPythonWorker(
+  getTrackerScriptPath,
+  () => [],
+  () => (detectedPythonCmd ? [detectedPythonCmd] : ['python', 'py', 'python3']),
+  20000
+)
+
+async function runTrackerDbAsync(args: string[], stdinData?: string): Promise<any> {
+  // Fast path: reuse warm persistent Python worker (zero process-spawn overhead)
+  const workerResult = await trackerWorker.request(args, stdinData)
+  if (workerResult !== null) {
+    return workerResult
+  }
+
   return new Promise((resolve) => {
     const script = getTrackerScriptPath()
     if (!script) return resolve(null)

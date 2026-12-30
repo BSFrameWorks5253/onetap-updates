@@ -1,6 +1,6 @@
 {
   "name": "One_Tap",
-  "version": "26.12.1",
+  "version": "26.12.4",
   "description": "UniDesk Studio \u2014 Next-Generation Automated Video Production Workstation, Sequential Multi-Batch Rendering Engine and Media Asset Management Platform for Windows and Linux.",
   "author": "BS.Framework <bs.framework5253@gmail.com>",
   "license": "SEE LICENSE IN LICENSE",
@@ -104,7 +104,7 @@
     "publish": {
       "provider": "github",
       "owner": "BSFrameWorks5253",
-      "repo": "onetap-workstation"
+      "repo": "onetap-updates"
     },
     "win": {
       "target": [

@@ -17,7 +17,7 @@ import { get } from '../core/settingsManager'
 import appPackageJson from '../../../package.json'
 
 // Target GitHub Repository & Default Anything Ecosystem Directory
-const GITHUB_REPO = process.env.GITHUB_REPO || 'BSFrameWorks5253/onetap-workstation'
+const GITHUB_REPO = process.env.GITHUB_REPO || 'BSFrameWorks5253/onetap-updates'
 export const DEFAULT_ANYTHING_PATH = path.resolve(app.getAppPath(), '..', '..', '..', 'Anything', 'Anything')
 
 export interface UpdateManifest {
@@ -39,7 +39,48 @@ export interface UpdateManifest {
 
 // Cache for update manifest details
 let cachedUpdateManifest: UpdateManifest | null = null
+let cachedManifestTimestamp = 0
+let inFlightUpdateCheck: Promise<UpdateManifest> | null = null
 let lastDownloadedInstallerPath: string | null = null
+const UPDATE_CACHE_TTL_MS = 30_000
+
+async function pathExists(p: string): Promise<boolean> {
+  if (!p) return false
+  try {
+    await fs.promises.access(p)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function readJsonSafe<T = any>(p: string): Promise<T | null> {
+  try {
+    const raw = await fs.promises.readFile(p, 'utf8')
+    return JSON.parse(raw) as T
+  } catch {
+    return null
+  }
+}
+
+async function getFileSize(p: string): Promise<number> {
+  try {
+    const st = await fs.promises.stat(p)
+    return st.size
+  } catch {
+    return 0
+  }
+}
+
+function computeSha256File(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256')
+    const stream = fs.createReadStream(filePath)
+    stream.on('data', (chunk) => hash.update(chunk))
+    stream.on('end', () => resolve(hash.digest('hex')))
+    stream.on('error', reject)
+  })
+}
 
 // Current workstation version from app / package.json
 export function getWorkstationVersion(): string {
@@ -54,7 +95,7 @@ export function getWorkstationVersion(): string {
     }
   } catch {}
   try {
-    return (app.getVersion() || (appPackageJson?.version as string) || '26.12.1').trim()
+    return (app.getVersion() || (appPackageJson?.version as string) || '26.12.4').trim()
   } catch {
     return (appPackageJson?.version as string) || '26.11.04'
   }
@@ -97,13 +138,15 @@ export function resolveGithubToken(): string {
 /**
  * Native utility to follow HTTPS redirects recursively and establish GET stream
  */
-function getUrlStream(targetUrl: string, options: any = {}): Promise<http.IncomingMessage> {
+function getUrlStream(targetUrl: string, options: any = {}, redirectsLeft = 5): Promise<http.IncomingMessage> {
   return new Promise((resolve, reject) => {
     const parsedUrl = new URL(targetUrl)
     const client = parsedUrl.protocol === 'https:' ? https : http
+    const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : 12000
 
     const reqOptions: any = {
       method: 'GET',
+      timeout: timeoutMs,
       headers: {
         'User-Agent': 'OneTap-Workstation-Updater',
         ...(options.headers || {})
@@ -113,19 +156,39 @@ function getUrlStream(targetUrl: string, options: any = {}): Promise<http.Incomi
     const req = client.request(targetUrl, reqOptions, (res) => {
       // Handle HTTP redirection (301, 302, 307, 308)
       if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume()
+        if (redirectsLeft <= 0) {
+          reject(new Error('Too many HTTP redirects while fetching update'))
+          return
+        }
         let redirectUrl = res.headers.location
         if (!redirectUrl.startsWith('http://') && !redirectUrl.startsWith('https://')) {
           redirectUrl = new URL(redirectUrl, targetUrl).toString()
         }
-        getUrlStream(redirectUrl, options).then(resolve).catch(reject)
+        getUrlStream(redirectUrl, options, redirectsLeft - 1).then(resolve).catch(reject)
       } else {
         resolve(res)
       }
     })
 
+    req.on('timeout', () => {
+      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`))
+    })
     req.on('error', (err) => reject(err))
     req.end()
   })
+}
+
+async function fetchUrlText(targetUrl: string, options: any = {}): Promise<{ statusCode: number; body: string }> {
+  const stream = await getUrlStream(targetUrl, options)
+  const statusCode = stream.statusCode || 0
+  const body = await new Promise<string>((resolve, reject) => {
+    let data = ''
+    stream.on('data', (chunk) => { data += chunk })
+    stream.on('end', () => resolve(data))
+    stream.on('error', reject)
+  })
+  return { statusCode, body }
 }
 
 /**
@@ -212,7 +275,7 @@ export async function checkAnythingUpdate(customPath?: string): Promise<UpdateMa
   const appData = process.env.APPDATA || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, 'AppData', 'Roaming') : '');
   const parentOfApp = path.resolve(app.getAppPath(), '..', '..');
 
-  const candidates = [
+  const rawCandidates = [
     customPath,
     cliArg,
     process.env.ANYTHING_DIR,
@@ -226,7 +289,10 @@ export async function checkAnythingUpdate(customPath?: string): Promise<UpdateMa
     path.resolve(process.cwd(), '..', 'Anything'),
     path.resolve(process.cwd(), '..', 'Anything', 'Anything'),
     DEFAULT_ANYTHING_PATH
-  ].filter((p): p is string => Boolean(p && typeof p === 'string' && fs.existsSync(p)));
+  ].filter((p): p is string => Boolean(p && typeof p === 'string'));
+
+  const candidateChecks = await Promise.all(rawCandidates.map(async (p) => ((await pathExists(p)) ? p : null)));
+  const candidates = candidateChecks.filter((p): p is string => Boolean(p));
 
   let anythingDir = '';
   let catalogPath = '';
@@ -234,15 +300,15 @@ export async function checkAnythingUpdate(customPath?: string): Promise<UpdateMa
     const cat1 = path.join(cand, 'published-apps', 'catalog.json');
     const cat2 = path.join(cand, 'ecosystem_catalog.json');
     const rel1 = path.join(cand, 'releases');
-    if (fs.existsSync(cat1)) {
+    if (await pathExists(cat1)) {
       anythingDir = cand;
       catalogPath = cat1;
       break;
-    } else if (fs.existsSync(cat2)) {
+    } else if (await pathExists(cat2)) {
       anythingDir = cand;
       catalogPath = cat2;
       break;
-    } else if (fs.existsSync(rel1)) {
+    } else if (await pathExists(rel1)) {
       anythingDir = cand;
       break;
     }
@@ -261,20 +327,20 @@ export async function checkAnythingUpdate(customPath?: string): Promise<UpdateMa
     path.resolve(process.cwd(), '..', '..', 'Anything Child app realse', 'one-tap'),
   ];
   for (const crb of childReleaseBases) {
-    if (fs.existsSync(crb)) {
+    if (await pathExists(crb)) {
       try {
-        const subdirs = fs.readdirSync(crb, { withFileTypes: true });
+        const subdirs = await fs.promises.readdir(crb, { withFileTypes: true });
         for (const sub of subdirs) {
           if (sub.isDirectory()) {
             const vStr = sub.name.replace(/^v/i, '').trim();
             if (vStr && (!bestVersion || compareVersions(vStr, bestVersion) > 0)) {
               const subPath = path.join(crb, sub.name);
-              const subFiles = fs.readdirSync(subPath);
+              const subFiles = await fs.promises.readdir(subPath);
               const exe = subFiles.find((f) => f.toLowerCase().endsWith('.exe'));
               if (exe) {
                 bestVersion = vStr;
                 bestExePath = path.join(subPath, exe);
-                try { bestExeSize = fs.statSync(bestExePath).size; } catch {}
+                bestExeSize = await getFileSize(bestExePath);
                 bestReleaseRecord = {
                   tagline: `One Tap v${vStr}`,
                   summary: `Direct local release from Anything Child app realse`,
@@ -294,9 +360,9 @@ export async function checkAnythingUpdate(customPath?: string): Promise<UpdateMa
 
   // 1. Scan published-apps/catalog.json
   const diskCatalogFile = catalogPath || path.join(anythingDir, 'published-apps', 'catalog.json')
-  if (fs.existsSync(diskCatalogFile)) {
+  if (await pathExists(diskCatalogFile)) {
     try {
-      const catalog = JSON.parse(fs.readFileSync(diskCatalogFile, 'utf8'))
+      const catalog = await readJsonSafe<any[]>(diskCatalogFile)
       if (Array.isArray(catalog)) {
         const entry = catalog.find((a: any) => {
           const id = (a.id || '').toLowerCase().replace(/^app-/, '')
@@ -313,9 +379,9 @@ export async function checkAnythingUpdate(customPath?: string): Promise<UpdateMa
               newFeatures: entry.changelog || [],
               releaseDate: entry.publishedAt ? new Date(entry.publishedAt).toISOString().split('T')[0] : ''
             }
-            if (entry.localPackagePath && fs.existsSync(entry.localPackagePath)) {
+            if (entry.localPackagePath && await pathExists(entry.localPackagePath)) {
               bestExePath = entry.localPackagePath
-              try { bestExeSize = fs.statSync(bestExePath).size } catch {}
+              bestExeSize = await getFileSize(bestExePath)
             }
           }
 
@@ -324,9 +390,9 @@ export async function checkAnythingUpdate(customPath?: string): Promise<UpdateMa
               if (h.version && (!bestVersion || compareVersions(h.version, bestVersion) > 0)) {
                 bestVersion = h.version
                 bestReleaseRecord = h
-                if (h.downloadUrl && fs.existsSync(h.downloadUrl)) {
+                if (h.downloadUrl && await pathExists(h.downloadUrl)) {
                   bestExePath = h.downloadUrl
-                  try { bestExeSize = fs.statSync(bestExePath).size } catch {}
+                  bestExeSize = await getFileSize(bestExePath)
                 }
               }
             }
@@ -349,22 +415,20 @@ export async function checkAnythingUpdate(customPath?: string): Promise<UpdateMa
   ]
 
   for (const folder of releaseFolders) {
-    if (!fs.existsSync(folder)) continue
+    if (!(await pathExists(folder))) continue
 
     // Check app.json in this folder
     const appJsonPath = path.join(folder, 'app.json')
-    if (fs.existsSync(appJsonPath)) {
-      try {
-        const appJson = JSON.parse(fs.readFileSync(appJsonPath, 'utf8'))
-        if (appJson?.version && (!bestVersion || compareVersions(appJson.version, bestVersion) > 0)) {
-          bestVersion = appJson.version
-        }
-      } catch {}
+    if (await pathExists(appJsonPath)) {
+      const appJson = await readJsonSafe(appJsonPath)
+      if (appJson?.version && (!bestVersion || compareVersions(appJson.version, bestVersion) > 0)) {
+        bestVersion = appJson.version
+      }
     }
 
     // Inspect subdirectories (e.g. V-26.10.21, V-26.10.21)
     try {
-      const items = fs.readdirSync(folder, { withFileTypes: true })
+      const items = await fs.promises.readdir(folder, { withFileTypes: true })
       for (const item of items) {
         if (item.isDirectory()) {
           const vMatch = item.name.match(/^V-?([0-9.]+)/i)
@@ -372,19 +436,16 @@ export async function checkAnythingUpdate(customPath?: string): Promise<UpdateMa
             const ver = vMatch[1]
             const verDir = path.join(folder, item.name)
 
-            let relJson: any = null
             const relJsonPath = path.join(verDir, 'release.json')
-            if (fs.existsSync(relJsonPath)) {
-              try { relJson = JSON.parse(fs.readFileSync(relJsonPath, 'utf8')) } catch {}
-            }
+            const relJson = (await pathExists(relJsonPath)) ? await readJsonSafe(relJsonPath) : null
 
             let foundExe = ''
             let foundExeSize = 0
-            const dirFiles = fs.readdirSync(verDir)
+            const dirFiles = await fs.promises.readdir(verDir)
             const exeCandidate = dirFiles.find(f => f.endsWith('.exe'))
             if (exeCandidate) {
               foundExe = path.join(verDir, exeCandidate)
-              try { foundExeSize = fs.statSync(foundExe).size } catch {}
+              foundExeSize = await getFileSize(foundExe)
             }
 
             if (!bestVersion || compareVersions(ver, bestVersion) >= 0) {
@@ -403,7 +464,7 @@ export async function checkAnythingUpdate(customPath?: string): Promise<UpdateMa
             if (!bestVersion || compareVersions(ver, bestVersion) >= 0) {
               bestVersion = ver
               bestExePath = path.join(folder, item.name)
-              try { bestExeSize = fs.statSync(bestExePath).size } catch {}
+              bestExeSize = await getFileSize(bestExePath)
             }
           }
         }
@@ -451,17 +512,17 @@ export async function checkAnythingUpdate(customPath?: string): Promise<UpdateMa
 
   const fallbackExe = path.join(anythingDir, 'release', 'One Tap', `V-${bestVersion}`, `OneTap-V-${bestVersion}.exe`);
   let remoteCatalogUrl = '';
-  if (catalogPath && fs.existsSync(catalogPath)) {
-    try {
-      const cat = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
-      const match = (Array.isArray(cat) ? cat : []).find((a: any) => {
-        const id = (a.id || '').toLowerCase().replace(/^app-/, '');
-        return id === 'one-tap' || id === 'onetap' || (a.name || '').toLowerCase() === 'one tap';
-      });
-      if (match?.downloadUrl) remoteCatalogUrl = match.downloadUrl;
-    } catch {}
+  if (catalogPath && await pathExists(catalogPath)) {
+    const cat = await readJsonSafe<any[]>(catalogPath);
+    const match = (Array.isArray(cat) ? cat : []).find((a: any) => {
+      const id = (a.id || '').toLowerCase().replace(/^app-/, '');
+      return id === 'one-tap' || id === 'onetap' || (a.name || '').toLowerCase() === 'one tap';
+    });
+    if (match?.downloadUrl) remoteCatalogUrl = match.downloadUrl;
   }
-  const targetDownloadUrl = (bestExePath && fs.existsSync(bestExePath) ? bestExePath : '') || remoteCatalogUrl || fallbackExe
+  const hasBestExe = Boolean(bestExePath && await pathExists(bestExePath));
+  const targetDownloadUrl = (hasBestExe ? bestExePath : '') || remoteCatalogUrl || fallbackExe;
+  const isLocalFile = Boolean(targetDownloadUrl && await pathExists(targetDownloadUrl));
 
   const manifest: UpdateManifest = {
     updateAvailable: isNew,
@@ -473,7 +534,7 @@ export async function checkAnythingUpdate(customPath?: string): Promise<UpdateMa
     size: sizeStr,
     releaseNotes: notes,
     source: 'anything',
-    isLocalFile: Boolean(targetDownloadUrl && fs.existsSync(targetDownloadUrl)),
+    isLocalFile,
     anythingPath: anythingDir
   }
 
@@ -494,32 +555,30 @@ export async function checkGitHubUpdate(): Promise<UpdateManifest> {
   const repoName = GITHUB_REPO.trim().replace(/^https:\/\/github\.com\//i, '')
   const currentVer = getWorkstationVersion().trim()
 
-  // 1. Try fetching Raw Git Manifest from main branch (Zero API Rate Limit)
+  // 1. Optional Raw Git Manifest (only for repos that host version/update.json; skip for binary-only onetap-updates)
   let rawManifestData: any = null
-  try {
-    const rawUrl = `https://raw.githubusercontent.com/${repoName}/main/version/update.json`
-    console.log(`[Updater] Querying Raw Git Manifest: ${rawUrl}`)
-    const rawStream = await getUrlStream(rawUrl, {
-      headers: { 'Cache-Control': 'no-cache' }
-    })
-    const rawBody = await new Promise<string>((resolve, reject) => {
-      let b = ''
-      rawStream.on('data', chunk => b += chunk)
-      rawStream.on('end', () => resolve(b))
-      rawStream.on('error', reject)
-    })
-    const parsed = JSON.parse(rawBody)
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      const sorted = [...parsed].sort((a, b) => compareVersions(b.version, a.version))
-      rawManifestData = sorted[0]
-    } else if (parsed && parsed.version) {
-      rawManifestData = parsed
+  if (!repoName.toLowerCase().endsWith('/onetap-updates')) {
+    try {
+      const rawUrl = `https://raw.githubusercontent.com/${repoName}/main/version/update.json`
+      const { statusCode, body } = await fetchUrlText(rawUrl, {
+        timeoutMs: 4000,
+        headers: { 'Cache-Control': 'no-cache' }
+      })
+      if (statusCode >= 200 && statusCode < 300) {
+        const parsed = JSON.parse(body)
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const sorted = [...parsed].sort((a, b) => compareVersions(b.version, a.version))
+          rawManifestData = sorted[0]
+        } else if (parsed && parsed.version) {
+          rawManifestData = parsed
+        }
+      }
+    } catch (rawErr) {
+      console.warn('[Updater] Raw git manifest check notice:', rawErr)
     }
-  } catch (rawErr) {
-    console.warn('[Updater] Raw git manifest check notice:', rawErr)
   }
 
-  // 2. Query GitHub Releases API with optional Auth Token
+  // 2. Query GitHub Releases API (prefer lightweight /releases/latest with 6s timeout, fallback to per_page=5)
   const token = resolveGithubToken()
   const apiHeaders: Record<string, string> = {
     'Accept': 'application/vnd.github.v3+json'
@@ -528,33 +587,39 @@ export async function checkGitHubUpdate(): Promise<UpdateManifest> {
     apiHeaders['Authorization'] = `Bearer ${token}`
   }
 
+  const isDesktopRelease = (r: any): boolean => {
+    if (!r || r.draft || r.prerelease) return false
+    const tag = String(r.tag_name || r.name || '').toLowerCase()
+    if (tag.includes('-mobile') || tag.endsWith('mobile')) return false
+    const assets = Array.isArray(r.assets) ? r.assets : []
+    if (assets.length > 0 && assets.every((a: any) => String(a?.name || '').toLowerCase().endsWith('.apk'))) {
+      return false
+    }
+    return Boolean(r.tag_name || r.name)
+  }
+
   let releaseApiData: any = null
   try {
-    const fetchUrl = `https://api.github.com/repos/${repoName}/releases?per_page=15`
-    console.log(`[Updater] Querying GitHub Releases API: ${fetchUrl}`)
-    const responseStream = await getUrlStream(fetchUrl, { headers: apiHeaders })
-    const responseBody = await new Promise<string>((resolve, reject) => {
-      let body = ''
-      responseStream.on('data', chunk => body += chunk)
-      responseStream.on('end', () => resolve(body))
-      responseStream.on('error', reject)
-    })
-    const parsed = JSON.parse(responseBody)
-    const releases = Array.isArray(parsed) ? parsed : (parsed?.tag_name ? [parsed] : [])
-    const desktopRel = releases.find((r: any) => {
-      if (!r || r.draft || r.prerelease) return false
-      const tag = String(r.tag_name || r.name || '').toLowerCase()
-      if (tag.includes('-mobile') || tag.endsWith('mobile')) return false
-      const assets = Array.isArray(r.assets) ? r.assets : []
-      if (assets.length > 0 && assets.every((a: any) => String(a?.name || '').toLowerCase().endsWith('.apk'))) {
-        return false
+    const latestUrl = `https://api.github.com/repos/${repoName}/releases/latest`
+    const latestRes = await fetchUrlText(latestUrl, { headers: apiHeaders, timeoutMs: 6000 })
+    if (latestRes.statusCode >= 200 && latestRes.statusCode < 300) {
+      const parsedLatest = JSON.parse(latestRes.body)
+      if (isDesktopRelease(parsedLatest)) {
+        releaseApiData = parsedLatest
       }
-      return Boolean(r.tag_name || r.name)
-    })
-    if (desktopRel) {
-      releaseApiData = desktopRel
-    } else if (parsed?.message) {
-      console.warn(`[Updater] GitHub API note: ${parsed.message}`)
+    }
+
+    if (!releaseApiData) {
+      const listUrl = `https://api.github.com/repos/${repoName}/releases?per_page=5`
+      const listRes = await fetchUrlText(listUrl, { headers: apiHeaders, timeoutMs: 6000 })
+      const parsed = JSON.parse(listRes.body)
+      const releases = Array.isArray(parsed) ? parsed : (parsed?.tag_name ? [parsed] : [])
+      const desktopRel = releases.find(isDesktopRelease)
+      if (desktopRel) {
+        releaseApiData = desktopRel
+      } else if (parsed?.message) {
+        console.warn(`[Updater] GitHub API note: ${parsed.message}`)
+      }
     }
   } catch (apiErr) {
     console.warn('[Updater] GitHub Releases API query note:', apiErr)
@@ -643,53 +708,68 @@ export async function checkGitHubUpdate(): Promise<UpdateManifest> {
  * Unified update checker: Prioritizes Anything ecosystem, falls back to GitHub Releases
  */
 export async function checkForUpdates(preferredSource?: 'anything' | 'github' | 'all'): Promise<UpdateManifest> {
-  const currentVer = getWorkstationVersion().trim()
+  if (cachedUpdateManifest && (Date.now() - cachedManifestTimestamp) < UPDATE_CACHE_TTL_MS) {
+    return cachedUpdateManifest
+  }
+  if (inFlightUpdateCheck) {
+    return inFlightUpdateCheck
+  }
 
-  // 1. Check Anything Ecosystem first if allowed
-  if (preferredSource !== 'github') {
+  inFlightUpdateCheck = (async () => {
+    const currentVer = getWorkstationVersion().trim()
+
+    // 1. Check Anything Ecosystem first if allowed
+    if (preferredSource !== 'github') {
+      try {
+        const anythingManifest = await checkAnythingUpdate()
+        if (anythingManifest && anythingManifest.updateAvailable) {
+          cachedUpdateManifest = anythingManifest
+          cachedManifestTimestamp = Date.now()
+          return anythingManifest
+        }
+        if (anythingManifest && preferredSource === 'anything') {
+          cachedUpdateManifest = anythingManifest
+          cachedManifestTimestamp = Date.now()
+          return anythingManifest
+        }
+      } catch (e) {
+        console.warn('[Updater] Anything check error (non-fatal):', e)
+      }
+    }
+
+    // 2. Check GitHub Releases
     try {
-      const anythingManifest = await checkAnythingUpdate()
-      if (anythingManifest && anythingManifest.updateAvailable) {
-        cachedUpdateManifest = anythingManifest
-        return anythingManifest
-      }
-      if (anythingManifest && preferredSource === 'anything') {
-        cachedUpdateManifest = anythingManifest
-        return anythingManifest
-      }
-    } catch (e) {
-      console.warn('[Updater] Anything check error (non-fatal):', e)
-    }
-  }
-
-  // 2. Check GitHub Releases
-  try {
-    const githubManifest = await checkGitHubUpdate()
-    if (githubManifest && githubManifest.updateAvailable) {
+      const githubManifest = await checkGitHubUpdate()
       cachedUpdateManifest = githubManifest
+      cachedManifestTimestamp = Date.now()
       return githubManifest
+    } catch (err) {
+      console.warn('[Updater] GitHub check error (non-fatal):', err)
     }
-    cachedUpdateManifest = githubManifest
-    return githubManifest
-  } catch (err) {
-    console.warn('[Updater] GitHub check error (non-fatal):', err)
-  }
 
-  // 3. Up-to-date fallback manifest
-  const fallback: UpdateManifest = {
-    updateAvailable: false,
-    currentVersion: currentVer,
-    latestVersion: currentVer,
-    releaseName: `One Tap v${currentVer}`,
-    releaseDate: new Date().toISOString().split('T')[0],
-    downloadUrl: '',
-    size: '',
-    releaseNotes: `Workstation verified. Current release: v${currentVer}. Sourced from Anything & GitHub.`,
-    source: 'anything',
-    isLocalFile: false
+    // 3. Up-to-date fallback manifest
+    const fallback: UpdateManifest = {
+      updateAvailable: false,
+      currentVersion: currentVer,
+      latestVersion: currentVer,
+      releaseName: `One Tap v${currentVer}`,
+      releaseDate: new Date().toISOString().split('T')[0],
+      downloadUrl: '',
+      size: '',
+      releaseNotes: `Workstation verified. Current release: v${currentVer}. Sourced from Anything & GitHub.`,
+      source: 'anything',
+      isLocalFile: false
+    }
+    cachedUpdateManifest = fallback
+    cachedManifestTimestamp = Date.now()
+    return fallback
+  })()
+
+  try {
+    return await inFlightUpdateCheck
+  } finally {
+    inFlightUpdateCheck = null
   }
-  cachedUpdateManifest = fallback
-  return fallback
 }
 
 /**
@@ -964,12 +1044,9 @@ export function registerUpdateIPC(mainWindowGetter: () => BrowserWindow | null):
             }
           }
 
-          // Verify SHA-256 checksum if provided in manifest
+          // Verify SHA-256 checksum if provided in manifest (streaming, non-blocking)
           if (manifest && manifest.checksum) {
-            const fileBuffer = fs.readFileSync(finalInstallerPath)
-            const hashSum = crypto.createHash('sha256')
-            hashSum.update(fileBuffer)
-            const hex = hashSum.digest('hex')
+            const hex = await computeSha256File(finalInstallerPath)
             if (manifest.checksum !== 'MOCK_SHA256_CHECKSUM_VAL' && hex !== manifest.checksum) {
               throw new Error(`Integrity checksum mismatch. Expected ${manifest.checksum}, got ${hex}.`)
             }

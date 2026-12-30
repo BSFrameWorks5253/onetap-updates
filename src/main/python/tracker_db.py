@@ -1091,9 +1091,10 @@ def update_safar_path(conn, safar_name: str, old_path: str, new_path: str, new_d
     conn.commit()
     return {'success': True, 'safar_name': safar_clean, 'new_path': new_path}
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description="Autonomous Task & Production Tracker SQLite Backend")
     parser.add_argument('--db', help="Path to sqlite db file")
+    parser.add_argument('--worker', action='store_true', help="Run as persistent JSON-line worker")
     parser.add_argument('--init', action='store_true', help="Initialize tracker database")
     parser.add_argument('--get-all', action='store_true', help="Retrieve all tracker safars and tasks")
     parser.add_argument('--remove-safar-records', action='store_true', help="Remove a Safar's tracker records without deleting files")
@@ -1130,7 +1131,173 @@ def main():
     parser.add_argument('--category', help="Filter by category: final_render, working_project, raw_footage, folder")
     parser.add_argument('--drive-root', help="Filter by drive root e.g. D: or E:")
     parser.add_argument('--limit', type=int, default=200, help="Max results to return")
+    return parser
 
+def execute_command(conn, db_file, args, stdin_data=None):
+    if args.init:
+        return {'success': True, 'db': db_file}
+
+    if args.get_history:
+        logs = get_history_logs(conn, args.safar, args.date)
+        return {'success': True, 'logs': logs}
+
+    if args.get_all:
+        data = get_all_data(conn)
+        return {'success': True, 'data': data, 'db': db_file}
+
+    if args.remove_safar_records:
+        return remove_safar_records(conn, args.safar)
+
+    if args.remove_task:
+        return remove_task_record(conn, args.safar, args.date)
+
+    if args.remove_drive:
+        return remove_drive_records(conn, args.remove_drive)
+
+    if args.clean_reset:
+        return reset_and_clean_tracker(conn, preserve_submitted=True)
+
+    if args.search_resources:
+        results = search_resources(
+            conn,
+            query=args.query,
+            file_type=args.file_type,
+            category=args.category,
+            drive_root=args.drive_root,
+            limit=args.limit
+        )
+        return {'success': True, 'results': results, 'count': len(results), 'db': db_file}
+
+    if args.resource_stats:
+        stats = get_resource_stats(conn)
+        return {'success': True, 'stats': stats, 'db': db_file}
+
+    if args.upsert_resources:
+        data_str = ''
+        if args.data:
+            if os.path.isfile(args.data):
+                with open(args.data, 'r', encoding='utf-8') as f:
+                    data_str = f.read()
+            else:
+                data_str = args.data
+        elif stdin_data is not None:
+            data_str = stdin_data
+        else:
+            data_str = sys.stdin.read()
+
+        payload = json.loads(data_str) if data_str.strip() else []
+        resources_list = payload if isinstance(payload, list) else payload.get('resources', [])
+        count = upsert_resources(conn, resources_list)
+        return {'success': True, 'resourcesUpserted': count, 'db': db_file}
+
+    if args.set_manual_status:
+        data_str = ''
+        if args.data:
+            if os.path.isfile(args.data):
+                with open(args.data, 'r', encoding='utf-8') as f:
+                    data_str = f.read()
+            else:
+                data_str = args.data
+        elif stdin_data is not None:
+            data_str = stdin_data
+        else:
+            data_str = sys.stdin.read()
+
+        payload = json.loads(data_str) if data_str.strip() else {}
+        return set_manual_status(conn, payload)
+
+    if args.rename_safar:
+        old_name = args.old_safar or args.safar
+        new_name = args.new_safar
+        if not old_name or not new_name:
+            return {'success': False, 'error': 'Missing --old-safar or --new-safar'}
+        return rename_safar(
+            conn,
+            old_name=old_name,
+            new_name=new_name,
+            new_city=args.city,
+            new_year=args.year,
+            new_serial=args.serial
+        )
+
+    if args.update_safar_path:
+        payload = {}
+        if args.data:
+            try:
+                payload = json.loads(args.data) if not os.path.isfile(args.data) else json.load(open(args.data, 'r', encoding='utf-8'))
+            except Exception:
+                pass
+        elif stdin_data is not None:
+            try:
+                stdin_txt = stdin_data.strip()
+                if stdin_txt:
+                    payload = json.loads(stdin_txt)
+            except Exception:
+                pass
+        elif not sys.stdin.isatty():
+            try:
+                stdin_txt = sys.stdin.read().strip()
+                if stdin_txt:
+                    payload = json.loads(stdin_txt)
+            except Exception:
+                pass
+
+        s_name = args.safar or payload.get('safar_name')
+        o_path = args.old_path or payload.get('old_path')
+        n_path = args.new_path or payload.get('new_path')
+        n_drive = args.new_drive or payload.get('new_drive')
+
+        if not s_name or not n_path:
+            return {'success': False, 'error': 'Missing safar name or new path'}
+
+        return update_safar_path(conn, s_name, o_path or '', n_path, n_drive)
+
+    if args.upsert_batch:
+        data_str = ''
+        if args.data:
+            if os.path.isfile(args.data):
+                with open(args.data, 'r', encoding='utf-8') as f:
+                    data_str = f.read()
+            else:
+                data_str = args.data
+        elif stdin_data is not None:
+            data_str = stdin_data
+        else:
+            data_str = sys.stdin.read()
+
+        payload = json.loads(data_str) if data_str.strip() else {}
+        tasks = payload.get('tasks', [])
+        safars_list = payload.get('safars', [])
+        resources_list = payload.get('resources', [])
+
+        t_count = upsert_tasks(conn, tasks) if tasks else 0
+        if safars_list:
+            upsert_safars(conn, safars_list)
+        r_count = upsert_resources(conn, resources_list) if resources_list else 0
+
+        return {'success': True, 'tasksUpdated': t_count, 'resourcesUpdated': r_count, 'db': db_file}
+
+    return {'success': True, 'db': db_file}
+
+def run_worker_loop(parser, conn, db_file):
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        req_id = None
+        try:
+            req = json.loads(line)
+            req_id = req.get('id')
+            req_args = parser.parse_args(req.get('args', []))
+            result = execute_command(conn, db_file, req_args, req.get('stdin'))
+            sys.stdout.write(json.dumps({'id': req_id, 'result': result}) + '\n')
+            sys.stdout.flush()
+        except Exception as e:
+            sys.stdout.write(json.dumps({'id': req_id, 'result': {'success': False, 'error': str(e)}}) + '\n')
+            sys.stdout.flush()
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     db_file = get_db_path(args.db)
 
@@ -1138,156 +1305,12 @@ def main():
         conn = get_connection(db_file)
         init_db(conn)
 
-        if args.init:
-            print(json.dumps({'success': True, 'db': db_file}))
+        if args.worker:
+            run_worker_loop(parser, conn, db_file)
             return
 
-        if args.get_history:
-            logs = get_history_logs(conn, args.safar, args.date)
-            print(json.dumps({'success': True, 'logs': logs}))
-            return
-
-        if args.get_all:
-            data = get_all_data(conn)
-            print(json.dumps({'success': True, 'data': data, 'db': db_file}))
-            return
-
-        if args.remove_safar_records:
-            print(json.dumps(remove_safar_records(conn, args.safar)))
-            return
-
-        if args.remove_task:
-            print(json.dumps(remove_task_record(conn, args.safar, args.date)))
-            return
-
-        if args.remove_drive:
-            print(json.dumps(remove_drive_records(conn, args.remove_drive)))
-            return
-
-        if args.clean_reset:
-            print(json.dumps(reset_and_clean_tracker(conn, preserve_submitted=True)))
-            return
-
-        if args.search_resources:
-            results = search_resources(
-                conn,
-                query=args.query,
-                file_type=args.file_type,
-                category=args.category,
-                drive_root=args.drive_root,
-                limit=args.limit
-            )
-            print(json.dumps({'success': True, 'results': results, 'count': len(results), 'db': db_file}))
-            return
-
-        if args.resource_stats:
-            stats = get_resource_stats(conn)
-            print(json.dumps({'success': True, 'stats': stats, 'db': db_file}))
-            return
-
-        if args.upsert_resources:
-            data_str = ''
-            if args.data:
-                if os.path.isfile(args.data):
-                    with open(args.data, 'r', encoding='utf-8') as f:
-                        data_str = f.read()
-                else:
-                    data_str = args.data
-            else:
-                data_str = sys.stdin.read()
-
-            payload = json.loads(data_str) if data_str.strip() else []
-            resources_list = payload if isinstance(payload, list) else payload.get('resources', [])
-            count = upsert_resources(conn, resources_list)
-            print(json.dumps({'success': True, 'resourcesUpserted': count, 'db': db_file}))
-            return
-
-        if args.set_manual_status:
-            data_str = ''
-            if args.data:
-                if os.path.isfile(args.data):
-                    with open(args.data, 'r', encoding='utf-8') as f:
-                        data_str = f.read()
-                else:
-                    data_str = args.data
-            else:
-                data_str = sys.stdin.read()
-
-            payload = json.loads(data_str) if data_str.strip() else {}
-            res = set_manual_status(conn, payload)
-            print(json.dumps(res))
-            return
-
-        if args.rename_safar:
-            old_name = args.old_safar or args.safar
-            new_name = args.new_safar
-            if not old_name or not new_name:
-                print(json.dumps({'success': False, 'error': 'Missing --old-safar or --new-safar'}))
-                return
-            res = rename_safar(
-                conn,
-                old_name=old_name,
-                new_name=new_name,
-                new_city=args.city,
-                new_year=args.year,
-                new_serial=args.serial
-            )
-            print(json.dumps(res))
-            return
-
-        if args.update_safar_path:
-            payload = {}
-            if args.data:
-                try:
-                    payload = json.loads(args.data) if not os.path.isfile(args.data) else json.load(open(args.data, 'r', encoding='utf-8'))
-                except Exception:
-                    pass
-            elif not sys.stdin.isatty():
-                try:
-                    stdin_txt = sys.stdin.read().strip()
-                    if stdin_txt:
-                        payload = json.loads(stdin_txt)
-                except Exception:
-                    pass
-
-            s_name = args.safar or payload.get('safar_name')
-            o_path = args.old_path or payload.get('old_path')
-            n_path = args.new_path or payload.get('new_path')
-            n_drive = args.new_drive or payload.get('new_drive')
-
-            if not s_name or not n_path:
-                print(json.dumps({'success': False, 'error': 'Missing safar name or new path'}))
-                return
-
-            res = update_safar_path(conn, s_name, o_path or '', n_path, n_drive)
-            print(json.dumps(res))
-            return
-
-        if args.upsert_batch:
-            data_str = ''
-            if args.data:
-                if os.path.isfile(args.data):
-                    with open(args.data, 'r', encoding='utf-8') as f:
-                        data_str = f.read()
-                else:
-                    data_str = args.data
-            else:
-                data_str = sys.stdin.read()
-
-            payload = json.loads(data_str) if data_str.strip() else {}
-            tasks = payload.get('tasks', [])
-            safars_list = payload.get('safars', [])
-            resources_list = payload.get('resources', [])
-
-            t_count = upsert_tasks(conn, tasks) if tasks else 0
-            if safars_list:
-                upsert_safars(conn, safars_list)
-            r_count = upsert_resources(conn, resources_list) if resources_list else 0
-
-            print(json.dumps({'success': True, 'tasksUpdated': t_count, 'resourcesUpdated': r_count, 'db': db_file}))
-            return
-
-        print(json.dumps({'success': True, 'db': db_file}))
+        result = execute_command(conn, db_file, args)
+        print(json.dumps(result))
 
     except Exception as e:
         print(json.dumps({'success': False, 'error': str(e)}))

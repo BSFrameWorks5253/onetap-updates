@@ -14,6 +14,7 @@ import fs from 'fs'
 import { spawn, spawnSync, ChildProcess } from 'child_process'
 import readline from 'readline'
 import { generateSafarPdfHtml, exportHtmlToPdf } from '../core/safarPdfGenerator'
+import { PersistentPythonWorker } from '../core/pythonWorker'
 
 type WinGetter = () => BrowserWindow | null
 
@@ -93,7 +94,21 @@ function runPythonSync(scriptName: string, args: string[]): any {
   return { success: false, error: lastErrorDetail || `Failed to execute ${scriptName}` }
 }
 
-function runPythonAsync(scriptName: string, args: string[]): Promise<any> {
+const archiveCatalogWorker = new PersistentPythonWorker(
+  () => resolveScriptPath('archive_catalog_db.py'),
+  () => [],
+  getPythonExecutables,
+  30000
+)
+
+async function runPythonAsync(scriptName: string, args: string[]): Promise<any> {
+  if (scriptName === 'archive_catalog_db.py') {
+    const workerResult = await archiveCatalogWorker.request(args)
+    if (workerResult !== null) {
+      return workerResult
+    }
+  }
+
   const script = resolveScriptPath(scriptName)
   if (!script) {
     return Promise.resolve({ success: false, error: `Script ${scriptName} not found` })
